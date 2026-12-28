@@ -94,3 +94,7 @@ The results are in `dist`. To run the window straight from the source, use `pyth
 Please [open an issue](https://github.com/lokmenmessabhia/lokpix-ipa-generator/issues) and include the exact error message.
 
 LokPix IPA Generator is not affiliated with Apple or Sideloadly.
+
+## Licence
+
+[MIT](LICENSE). You may use, change and share the code if you keep the copyright notice.

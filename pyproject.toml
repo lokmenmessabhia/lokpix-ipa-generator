@@ -7,6 +7,7 @@ name = "lokpix-ipa-generator"
 description = "LokPix IPA Generator: package a compiled iOS .app bundle into an .ipa file"
 readme = "README.md"
 requires-python = ">=3.8"
+license = { text = "MIT" }
 dynamic = ["version"]
 
 [project.urls]
