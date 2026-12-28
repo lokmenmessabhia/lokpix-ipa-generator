@@ -18,7 +18,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 APP_NAME = "LokPix IPA Generator"
 
@@ -419,6 +419,26 @@ def generate(input_path, output=None, overwrite=True, progress=None):
             archive.close()
 
 
+def read_ipa(path):
+    """Describe an .ipa that already exists, as a Result."""
+    path = os.path.abspath(path)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            bundle, entries = _zip_entries(archive)
+            result = Result(path, path, bundle, _read_info(bundle, entries))
+    except (zipfile.BadZipFile, zlib.error, EOFError):
+        raise ConverterError(f"not a valid .ipa file, or it is damaged: {path}")
+    except (RuntimeError, NotImplementedError, OSError) as exc:
+        raise ConverterError(f"this .ipa cannot be read: {exc}")
+    result.warnings = _find_problems(result.info, entries)
+    for entry in entries.values():
+        if entry.kind != "dir":
+            result.files += 1
+            result.execs += entry.executable
+            result.bytes += entry.size
+    return result
+
+
 # --------------------------------------------------------------- command line
 
 
@@ -427,7 +447,7 @@ def build_parser():
         prog="lokpix-ipa",
         description=(
             f"{APP_NAME}: package a compiled iOS .app bundle into an .ipa file. "
-            "It does not compile or sign anything."
+            "The command line does not compile or sign anything."
         ),
     )
     p.add_argument("input", help="a zipped .app bundle, or an .app folder")

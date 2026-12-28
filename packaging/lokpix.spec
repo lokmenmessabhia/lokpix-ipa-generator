@@ -36,8 +36,14 @@ icon = os.path.join(ROOT, "assets", "lokpix.ico")
 a = Analysis(
     [os.path.join(ROOT, "ipaconverter_gui.py")],
     pathex=[ROOT],
-    datas=[(icon, "assets"), (os.path.join(ROOT, "assets", "logo.png"), "assets")],
-    excludes=["PIL", "numpy", "unittest", "pydoc"],
+    binaries=[(os.path.join(ROOT, "installer-helper", "target", "release", "lokpix-install.exe"), ".")],
+    datas=[
+        (icon, "assets"),
+        (os.path.join(ROOT, "assets", "mark-white.png"), "assets"),
+        (os.path.join(ROOT, "build", "THIRD-PARTY-LICENSES.txt"), "."),
+        (os.path.join(ROOT, "LICENSE"), "."),
+    ],
+    excludes=["numpy", "unittest", "pydoc", "PIL._avif", "PIL._webp"],
 )
 pyz = PYZ(a.pure)
 common = dict(console=False, icon=icon, upx=False)

@@ -1,4 +1,4 @@
-; Inno Setup recipe. Run through packaging/build.ps1, which passes AppVersion.
+; Inno Setup recipe. Run through packaging/build.ps1, which passes AppVersion and Dist.
 #define AppName "LokPix IPA Generator"
 #define AppExe AppName + ".exe"
 #define AppUrl "https://github.com/lokmenmessabhia/lokpix-ipa-generator"
@@ -21,7 +21,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupIconFile=..\assets\lokpix.ico
 UninstallDisplayIcon={app}\{#AppExe}
-OutputDir=..\dist
+OutputDir=..\{#Dist}
 OutputBaseFilename=LokPix-IPA-Generator-{#AppVersion}-setup
 Compression=lzma2
 SolidCompression=yes
@@ -31,7 +31,7 @@ WizardStyle=modern
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#AppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+Source: "..\{#Dist}\{#AppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"

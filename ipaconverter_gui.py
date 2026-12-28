@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
 import subprocess
 import sys
 import threading
 import webbrowser
 
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
+from PIL import Image, ImageDraw, ImageTk
+
+import ui
+from iphone_install import InstallView, find_helper
 from ipaconverter import (
     APP_NAME,
     ConverterError,
@@ -20,27 +23,18 @@ from ipaconverter import (
     __version__,
     format_size,
     generate,
+    read_ipa,
 )
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except ImportError:  # dropping files is optional
+    DND_FILES = TkinterDnD = None
 
 APP_TITLE = APP_NAME
 APP_ID = "LokPix.IPAGenerator"
 HOME_URL = "https://github.com/lokmenmessabhia/lokpix-ipa-generator"
-
-BG = "#F1F5F3"
-CARD = "#FFFFFF"
-BORDER = "#D3DEDA"
-TEXT = "#12302B"
-MUTED = "#5A706A"
-ACCENT = "#0E6B5A"
-ACCENT_HOVER = "#0A5749"
-ACCENT_PRESSED = "#08473C"
-DISABLED_BG = "#E3EAE7"
-DISABLED_FG = "#93A39E"
-ERROR = "#B3261E"
-WARNING = "#8A5A00"
-SUCCESS = "#0E6B5A"
-FONT = "Segoe UI"
-SEMIBOLD = "Segoe UI Semibold"
+STEPS = ("Choose your app", "Make the .ipa", "Install on iPhone")
 
 
 def asset(name):
@@ -52,7 +46,7 @@ def asset(name):
     ):
         if os.path.isfile(path):
             return path
-    return None
+    raise FileNotFoundError(name)
 
 
 def _prepare_windows():
@@ -98,324 +92,301 @@ def launch_external(args, cwd=None):
             set_dll_dir(ctypes.c_wchar_p(frozen_dir))
 
 
-def find_sideloadly():
-    """Locate sideloadly.exe: SIDELOADLY_PATH, common folders, PATH, App Paths."""
-    candidates = []
-    env = os.environ.get("SIDELOADLY_PATH", "").strip().strip('"')
-    if env:
-        candidates.append(env)
-    for base in (
-        os.environ.get("LOCALAPPDATA"),
-        os.environ.get("APPDATA"),
-        os.environ.get("ProgramFiles"),
-        os.environ.get("ProgramFiles(x86)"),
-    ):
-        if base:
-            candidates.append(os.path.join(base, "Sideloadly", "sideloadly.exe"))
-            candidates.append(os.path.join(base, "Sideloadly", "Sideloadly.exe"))
-    on_path = shutil.which("sideloadly")
-    if on_path:
-        candidates.append(on_path)
-    if os.name == "nt":
+def _new_root():
+    if TkinterDnD:
         try:
-            import winreg
-
-            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-                for sub in (
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\sideloadly.exe",
-                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\sideloadly.exe",
-                ):
-                    try:
-                        with winreg.OpenKey(root, sub) as key:
-                            val, _ = winreg.QueryValueEx(key, None)
-                            if val:
-                                candidates.append(str(val).strip('"'))
-                    except OSError:
-                        pass
-        except Exception:
+            return TkinterDnD.Tk()
+        except (RuntimeError, tk.TclError):
             pass
-    for path in candidates:
-        if path and os.path.isfile(path):
-            return path
-    return None
+    return tk.Tk()
+
+
+class BrandPanel(tk.Canvas):
+    """The left side: the logo, and how far the user has come."""
+
+    def __init__(self, parent, theme, on_about):
+        self.theme = theme
+        super().__init__(parent, width=theme.px(264), bd=0, highlightthickness=0, bg=ui.OCEAN)
+        self.step = 0
+        self.on_about = on_about
+        with Image.open(asset("mark-white.png")) as mark:
+            height = theme.px(196)
+            self._mark = mark.convert("RGBA").resize(
+                (round(mark.width * height / mark.height), height), Image.LANCZOS
+            )
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def set_step(self, step):
+        """Steps before this one are finished; 3 means all are."""
+        self.step = step
+        self._draw()
+
+    def _background(self, width, height):
+        k = 2
+        image = ui.gradient(width * k, height * k, ui.SKY, ui.DEEP, diagonal=True)
+        # The sweep in the corner of the LokPix artwork, one shade lighter.
+        shade = Image.new("L", image.size, 0)
+        r = round(width * k * 1.55)
+        ImageDraw.Draw(shade).ellipse(
+            (round(width * k * 0.30), height * k - round(r * 0.62),
+             round(width * k * 0.30) + 2 * r, height * k - round(r * 0.62) + 2 * r),
+            fill=26,
+        )
+        image.paste(Image.new("RGB", image.size, "white"), (0, 0), shade)
+        return image.resize((width, height), Image.LANCZOS)
+
+    def _draw(self):
+        width, height = self.winfo_width(), self.winfo_height()
+        if width < 10 or height < 10:
+            return
+        px = self.theme.px
+        self.delete("all")
+        left = px(32)
+        image = self._background(width, height)
+        image.paste(self._mark, (left, px(34)), self._mark)
+
+        top = height - px(196)
+        dots = ImageDraw.Draw(image)
+        small = px(22)
+        for i in range(len(STEPS)):
+            # Drawn four times larger, then reduced, for smooth circles.
+            dot = Image.new("RGBA", (small * 4, small * 4), (255, 255, 255, 0))
+            draw = ImageDraw.Draw(dot)
+            box = (6, 6, small * 4 - 7, small * 4 - 7)
+            if i < self.step:
+                draw.ellipse(box, fill="white")
+                s = small * 4
+                draw.line(
+                    [(s * .29, s * .52), (s * .44, s * .67), (s * .72, s * .36)],
+                    fill=ui.DEEP, width=max(6, s // 11), joint="curve",
+                )
+            elif i == self.step:
+                draw.ellipse(box, outline="white", width=9)
+                m = small * 4 * 0.33
+                draw.ellipse((m, m, small * 4 - m, small * 4 - m), fill="white")
+            else:
+                draw.ellipse(box, outline=(255, 255, 255, 150), width=6)
+            dot = dot.resize((small, small), Image.LANCZOS)
+            y = top + i * px(38)
+            if i:
+                x = left + small // 2
+                dots.line([(x, y - px(38) + small + px(3)), (x, y - px(4))], fill="#A9CDEB", width=px(2))
+            image.paste(dot, (left, y), dot)
+
+        self._image = ImageTk.PhotoImage(image)
+        self.create_image(0, 0, image=self._image, anchor="nw")
+        self.create_text(left, px(246), text="LokPix", font=self.theme.brand, fill="white", anchor="nw")
+        self.create_text(
+            left + px(1), px(290), text="IPA Generator", font=self.theme.body, fill="white", anchor="nw"
+        )
+        for i, name in enumerate(STEPS):
+            self.create_text(
+                left + small + px(12), top + i * px(38) + small // 2, text=name, anchor="w",
+                font=self.theme.strong if i == self.step else self.theme.body, fill="white",
+            )
+        about = self.create_text(
+            left, height - px(34), text=f"About version {__version__}", font=self.theme.small,
+            fill="white", anchor="w",
+        )
+        self.tag_bind(about, "<Button-1>", lambda _e: self.on_about())
+        self.tag_bind(about, "<Enter>", lambda _e: self.configure(cursor="hand2"))
+        self.tag_bind(about, "<Leave>", lambda _e: self.configure(cursor=""))
 
 
 class App:
-    FIELDS = ("Version", "Bundle ID", "Minimum iOS", "Contents", "Saved to")
-
     def __init__(self, root=None):
         _prepare_windows()
-        self.root = root or tk.Tk()
+        self.root = root or _new_root()
         self.root.withdraw()
-        self.scale = self.root.winfo_fpixels("1i") / 96
+        self.theme = ui.Theme(self.root)
+        self.width = self.theme.px(500)
         self.root.title(APP_TITLE)
-        self.root.configure(bg=BG)
-        self._last_output = None
-        self._sideloadly_exe = None
+        self.root.configure(bg=ui.WHITE)
+        self.result = None
+        self.install_view = None
         self._busy = False
         self._events = queue.Queue()
-        self._logo = self._load_logo(52)
-
-        self.name_var = tk.StringVar()
-        self.warning_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Ready.")
-        self.field_vars = {name: tk.StringVar() for name in self.FIELDS}
-
-        self._setup_style()
         self._set_window_icon()
-        self._build()
-        self.root.bind("<Control-o>", lambda _e: self.import_zip())
-        self.root.bind("<Control-Shift-O>", lambda _e: self.import_folder())
+
+        px = self.theme.px
+        self.panel = BrandPanel(self.root, self.theme, self.show_about)
+        self.panel.pack(side="left", fill="y")
+        self.page = tk.Frame(self.root, bg=ui.WHITE, padx=px(38), pady=px(34))
+        self.page.pack(side="left", fill="both", expand=True)
+
+        self.root.bind("<Control-o>", lambda _e: self.choose_file())
+        self.root.bind("<Control-Shift-O>", lambda _e: self.choose_folder())
         self.root.bind("<F1>", lambda _e: self.show_about())
-        self._center(self.px(720), self.px(560))
-        self.root.minsize(self.px(620), self.px(540))
+        self.root.protocol("WM_DELETE_WINDOW", self.quit)
+        if DND_FILES and hasattr(self.root, "drop_target_register"):
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind("<<Drop>>", self._on_drop)
+        self.show_start()
+
+        width, height = px(264) + self.width + 2 * px(38), px(640)
+        x = (self.root.winfo_screenwidth() - width) // 2
+        y = max(0, (self.root.winfo_screenheight() - height) // 2 - px(24))
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        self.root.minsize(width, height)
         self.root.deiconify()
 
-    def px(self, n):
-        return round(n * self.scale)
-
-    def _center(self, width, height):
-        x = (self.root.winfo_screenwidth() - width) // 2
-        y = max(0, (self.root.winfo_screenheight() - height) // 2 - self.px(20))
-        self.root.geometry(f"{width}x{height}+{x}+{y}")
-
-    # ---------------------------------------------------------------- styling
-    def _setup_style(self):
-        style = ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure("TFrame", background=BG)
-        style.configure("Card.TFrame", background=CARD)
-
-        def label(name, bg, fg, size, family=FONT):
-            style.configure(name, background=bg, foreground=fg, font=(family, size))
-
-        label("Title.TLabel", BG, TEXT, 19, SEMIBOLD)
-        label("Sub.TLabel", BG, MUTED, 10)
-        label("Name.TLabel", CARD, TEXT, 16, SEMIBOLD)
-        label("Body.TLabel", CARD, MUTED, 10)
-        label("Key.TLabel", CARD, MUTED, 10)
-        label("Value.TLabel", CARD, TEXT, 10)
-        label("Warning.TLabel", CARD, WARNING, 10)
-
-        def button(name, bg, fg, hover, pressed, border, font, pad):
-            style.configure(
-                name,
-                background=bg,
-                foreground=fg,
-                font=font,
-                padding=(self.px(pad[0]), self.px(pad[1])),
-                borderwidth=1,
-                relief="raised",
-                bordercolor=border,
-                lightcolor=bg,
-                darkcolor=bg,
-                focuscolor=fg,
-                focusthickness=1,
-            )
-            states = [("disabled", DISABLED_BG), ("pressed", pressed), ("active", hover)]
-            style.map(
-                name,
-                background=states,
-                lightcolor=states,
-                darkcolor=states,
-                bordercolor=[("disabled", DISABLED_BG)],
-                foreground=[("disabled", DISABLED_FG)],
-                relief=[("pressed", "raised")],
-            )
-
-        button("Primary.TButton", ACCENT, "#FFFFFF", ACCENT_HOVER, ACCENT_PRESSED,
-               ACCENT, (SEMIBOLD, 11), (20, 10))
-        button("Secondary.TButton", CARD, TEXT, "#E9F0ED", "#DCE7E2",
-               "#B9C9C3", (FONT, 11), (18, 10))
-        button("Send.TButton", ACCENT, "#FFFFFF", ACCENT_HOVER, ACCENT_PRESSED,
-               ACCENT, (SEMIBOLD, 10), (16, 7))
-        button("Small.TButton", CARD, TEXT, "#E9F0ED", "#DCE7E2",
-               "#B9C9C3", (FONT, 10), (16, 7))
-        button("Quiet.TButton", BG, MUTED, "#E3EAE7", "#D6E0DC",
-               BG, (FONT, 10), (10, 5))
-        style.configure(
-            "Work.Horizontal.TProgressbar",
-            background=ACCENT,
-            troughcolor=BORDER,
-            bordercolor=BORDER,
-            lightcolor=ACCENT,
-            darkcolor=ACCENT,
-            borderwidth=0,
-            thickness=self.px(6),
-        )
-
-    def _load_logo(self, size):
-        path = asset("logo.png")
-        if not path:
-            return None
-        try:
-            # The source is 256 px wide; Tk can only shrink by whole-number steps.
-            image = tk.PhotoImage(master=self.root, file=path)
-            return image.subsample(max(1, round(256 / self.px(size))))
-        except tk.TclError:
-            return None
-
     def _set_window_icon(self):
-        ico = asset("lokpix.ico")
-        if os.name == "nt" and ico:
-            try:
-                self.root.iconbitmap(default=ico)
-                return
-            except tk.TclError:
-                pass
-        if self._logo:
-            self.root.iconphoto(True, self._logo)
+        try:
+            self.root.iconbitmap(default=asset("lokpix.ico"))
+        except tk.TclError:  # not Windows
+            self._icon = tk.PhotoImage(master=self.root, file=asset("logo.png"))
+            self.root.iconphoto(True, self._icon)
 
-    # ---------------------------------------------------------------- layout
-    def _build(self):
-        px = self.px
-        page = ttk.Frame(self.root, padding=(px(28), px(24), px(28), px(16)))
-        page.pack(fill="both", expand=True)
-        page.columnconfigure(0, weight=1)
-        page.rowconfigure(2, weight=1)
+    # ---------------------------------------------------------------- pages
+    def _new_page(self, step):
+        for child in self.page.winfo_children():
+            child.destroy()
+        self.install_view = None
+        self.panel.set_step(step)
 
-        header = ttk.Frame(page)
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(1, weight=1)
-        if self._logo:
-            tk.Label(header, image=self._logo, bg=BG, bd=0).grid(
-                row=0, column=0, rowspan=2, padx=(0, px(14))
+    def _text(self, text, gap=0, font=None, color=ui.MUTED, parent=None):
+        label = tk.Label(
+            parent or self.page, text=text, font=font or self.theme.body, fg=color, bg=ui.WHITE,
+            justify="left", anchor="w", wraplength=self.width, bd=0, padx=0,
+        )
+        label.pack(anchor="w", pady=(self.theme.px(gap), 0))
+        return label
+
+    def _title(self, text):
+        return self._text(text, font=self.theme.title, color=ui.INK)
+
+    def show_start(self, error=""):
+        self._new_page(0)
+        px = self.theme.px
+        self._title("Choose your app")
+        self._text("LokPix turns it into an .ipa and can install it on your iPhone.", 4)
+        if error:
+            ui.notice(self.page, self.theme, error, self.width).pack(
+                anchor="w", fill="x", pady=(px(14), 0)
             )
-        ttk.Label(header, text=APP_TITLE, style="Title.TLabel").grid(
-            row=0, column=1, sticky="sw"
+        height = px(300)
+        zone = tk.Canvas(
+            self.page, width=self.width, height=height, bg=ui.WHITE, bd=0, highlightthickness=0
         )
-        ttk.Label(
-            header,
-            text="Package a compiled iOS .app into an .ipa file.",
-            style="Sub.TLabel",
-        ).grid(row=1, column=1, sticky="nw")
-        ttk.Button(
-            header, text="About", style="Quiet.TButton", command=self.show_about
-        ).grid(row=0, column=2, sticky="ne")
+        zone.pack(anchor="w", pady=(px(22), 0))
+        self._zone_image = ui.rounded(
+            self.width, height, px(18), ui.MIST, ui.OCEAN, px(2), dash=px(8)
+        )
+        zone.create_image(0, 0, image=self._zone_image, anchor="nw")
+        middle = self.width // 2
+        lead = "Drop it here" if DND_FILES else "Pick it from this computer"
+        zone.create_text(middle, px(76), text=lead, font=(self.theme.title[0], 18), fill=ui.INK)
+        zone.create_text(
+            middle, px(120), width=self.width - px(80), justify="center", font=self.theme.body,
+            fill=ui.MUTED,
+            text="A zip with an .app inside, an .app folder, or a finished .ipa",
+        )
+        row = tk.Frame(zone, bg=ui.MIST)
+        self.file_btn = ui.Button(
+            row, self.theme, "Choose a file", self.choose_file, "primary", ui.MIST
+        )
+        self.file_btn.pack(side="left")
+        ui.Button(
+            row, self.theme, "Choose a folder", self.choose_folder, "secondary", ui.MIST
+        ).pack(side="left", padx=(px(10), 0))
+        zone.create_window(middle, px(198), window=row)
+        self._text(
+            "The app must already be compiled for a real iPhone. LokPix does not compile Xcode "
+            "projects.", 18, self.theme.small,
+        )
 
-        actions = ttk.Frame(page)
-        actions.grid(row=1, column=0, sticky="w", pady=(px(22), px(18)))
-        self.import_btn = ttk.Button(
-            actions,
-            text="Import zipped .app…",
-            style="Primary.TButton",
-            command=self.import_zip,
-        )
-        self.import_btn.pack(side="left")
-        self.folder_btn = ttk.Button(
-            actions,
-            text="Import .app folder…",
-            style="Secondary.TButton",
-            command=self.import_folder,
-        )
-        self.folder_btn.pack(side="left", padx=(px(10), 0))
+    def show_working(self, name):
+        self._new_page(1)
+        self._title("Making the .ipa")
+        self._text(name, 6)
+        self.bar = ui.Progress(self.page, self.theme, self.width)
+        self.bar.pack(anchor="w", pady=(self.theme.px(22), 0))
 
-        border = tk.Frame(
-            page, bg=CARD, highlightbackground=BORDER, highlightcolor=BORDER, highlightthickness=1
+    def show_result(self):
+        result = self.result
+        self._new_page(2)
+        px = self.theme.px
+        self._title(result.name)
+        self._text(
+            f"{os.path.basename(result.output)} is ready, {format_size(result.size)}.", 4
         )
-        border.grid(row=2, column=0, sticky="nsew")
-        self.empty = ttk.Frame(border, style="Card.TFrame", padding=px(24))
-        ttk.Label(self.empty, text="No app imported yet", style="Name.TLabel").pack(anchor="w")
-        self.empty_text = ttk.Label(
-            self.empty,
-            text=(
-                "Import a zip that contains an .app bundle, or the .app folder itself. "
-                "The .ipa is saved next to it.\n\n"
-                "The app must already be compiled for iPhone. The .ipa still has to be "
-                "signed, for example with Sideloadly, before an iPhone will install it."
-            ),
-            style="Body.TLabel",
-            justify="left",
-        )
-        self.empty_text.pack(anchor="w", pady=(px(8), 0), fill="x")
-        self.empty.pack(fill="both", expand=True)
-
-        self.card = card = ttk.Frame(border, style="Card.TFrame", padding=px(24))
-        card.columnconfigure(1, weight=1)
-        self.name_label = ttk.Label(card, textvariable=self.name_var, style="Name.TLabel")
-        self.name_label.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, px(10)))
-        self.value_labels = []
-        for row, name in enumerate(self.FIELDS, start=1):
-            ttk.Label(card, text=name, style="Key.TLabel").grid(
-                row=row, column=0, sticky="nw", padx=(0, px(24)), pady=px(3)
+        for warning in result.warnings:
+            ui.notice(self.page, self.theme, warning, self.width, "warning").pack(
+                anchor="w", fill="x", pady=(px(12), 0)
             )
-            value = ttk.Label(
-                card, textvariable=self.field_vars[name], style="Value.TLabel", justify="left"
+        table = tk.Frame(self.page, bg=ui.WHITE)
+        table.pack(anchor="w", pady=(px(20), 0))
+        for row, (name, value) in enumerate((
+            ("Version", result.version),
+            ("Bundle ID", result.bundle_id),
+            ("Minimum iOS", result.minimum_ios),
+            ("Contents", f"{result.files} files, {result.execs} executables, "
+                         f"{format_size(result.bytes)}"),
+            ("Saved in", os.path.dirname(result.output)),
+        )):
+            tk.Label(table, text=name, font=self.theme.body, fg=ui.MUTED, bg=ui.WHITE, padx=0).grid(
+                row=row, column=0, sticky="nw", pady=px(5)
             )
-            value.grid(row=row, column=1, sticky="nw", pady=px(3))
-            self.value_labels.append(value)
-        self.warning_label = ttk.Label(
-            card, textvariable=self.warning_var, style="Warning.TLabel", justify="left"
-        )
-        self.warning_label.grid(row=7, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
-        self.warning_label.grid_remove()
-        card.rowconfigure(8, weight=1)
-        buttons = ttk.Frame(card, style="Card.TFrame")
-        buttons.grid(row=9, column=0, columnspan=2, sticky="sw", pady=(px(16), 0))
-        self.sideload_btn = ttk.Button(
-            buttons,
-            text="Send to Sideloadly",
-            style="Send.TButton",
-            command=self.send_to_sideloadly,
-        )
-        self.sideload_btn.pack(side="left")
-        self.open_btn = ttk.Button(
-            buttons,
-            text="Open output folder",
-            style="Small.TButton",
-            command=self.open_output_folder,
-        )
-        self.open_btn.pack(side="left", padx=(px(10), 0))
-        border.bind("<Configure>", self._rewrap)
+            tk.Label(
+                table, text=value or "Not set", font=self.theme.body, fg=ui.INK, bg=ui.WHITE,
+                justify="left", wraplength=self.width - px(130),
+            ).grid(row=row, column=1, sticky="nw", padx=(px(22), 0), pady=px(5))
 
-        footer = ttk.Frame(page)
-        footer.grid(row=3, column=0, sticky="ew", pady=(px(14), 0))
-        footer.columnconfigure(0, weight=1)
-        self.status_label = tk.Label(
-            footer, textvariable=self.status_var, bg=BG, fg=MUTED, font=(FONT, 10), anchor="w", padx=0, bd=0
+        buttons = tk.Frame(self.page, bg=ui.WHITE)
+        buttons.pack(anchor="w", pady=(px(26), 0))
+        install = ui.Button(
+            buttons, self.theme, "Install on iPhone", self.install_on_iphone, "primary"
         )
-        self.status_label.grid(row=0, column=0, sticky="ew")
-        self.progress = ttk.Progressbar(
-            footer, style="Work.Horizontal.TProgressbar", length=px(180), maximum=1.0
+        install.pack(side="left")
+        ui.Button(buttons, self.theme, "Show in folder", self.open_output_folder).pack(
+            side="left", padx=(px(10), 0)
         )
-        self.progress.grid(row=0, column=1, sticky="e")
-        self.progress.grid_remove()
+        ui.Button(self.page, self.theme, "Choose another app", self.show_start, "quiet").pack(
+            anchor="w", pady=(px(14), 0)
+        )
+        if not find_helper():
+            install.enable(False)
+            self._text("Installing on an iPhone needs the Windows app from the releases page.", 10,
+                       self.theme.small)
 
-    def _rewrap(self, event):
-        inner = event.width - 2 * self.px(24) - 4
-        self.empty_text.configure(wraplength=inner)
-        self.name_label.configure(wraplength=inner)
-        self.warning_label.configure(wraplength=inner)
-        for label in self.value_labels:
-            label.configure(wraplength=max(self.px(200), inner - self.px(130)))
+    # ---------------------------------------------------------------- choosing
+    def _locked(self):
+        """True while something runs that a new app must not interrupt."""
+        return self._busy or self.install_view is not None
 
-    # ---------------------------------------------------------------- actions
-    def import_zip(self):
-        if self._busy:
+    def _on_drop(self, event):
+        paths = self.root.tk.splitlist(event.data)
+        if paths and not self._locked():
+            # Return to Windows first, so Explorer is not blocked by our work.
+            self.root.after(10, self.open_path, paths[0])
+        return event.action
+
+    def choose_file(self):
+        if self._locked():
             return
         path = filedialog.askopenfilename(
             parent=self.root,
-            title="Choose a zipped .app bundle",
-            filetypes=[("Zip files", "*.zip"), ("All files", "*.*")],
+            title="Choose a zipped .app or an .ipa",
+            filetypes=[("Zip and IPA files", "*.zip *.ipa"), ("All files", "*.*")],
         )
         if path:
-            self.convert_path(path)
+            self.open_path(path)
 
-    def import_folder(self):
-        if self._busy:
+    def choose_folder(self):
+        if self._locked():
             return
         path = filedialog.askdirectory(
             parent=self.root, title="Choose an .app folder", mustexist=True
         )
         if path:
-            self.convert_path(path)
+            self.open_path(path)
 
-    def convert_path(self, path, overwrite=False):
-        """Convert in the background, so the window keeps responding."""
-        if self._busy:
+    def open_path(self, path, overwrite=False):
+        """Make the .ipa in the background, so the window keeps responding."""
+        if self._locked():
             return
-        self._set_busy(True)
-        self._set_status(f"Packaging {os.path.basename(os.path.normpath(path))}…")
+        self._busy = True
+        self.show_working(os.path.basename(os.path.normpath(path)))
         threading.Thread(target=self._work, args=(path, overwrite), daemon=True).start()
         self._poll(path)
 
@@ -424,7 +395,10 @@ class App:
             self._events.put(("progress", fraction))
 
         try:
-            self._events.put(("done", generate(path, None, overwrite, progress)))
+            if path.lower().endswith(".ipa") and os.path.isfile(path):
+                self._events.put(("done", read_ipa(path)))
+            else:
+                self._events.put(("done", generate(path, None, overwrite, progress)))
         except OutputExistsError as exc:
             self._events.put(("exists", exc.path))
         except ConverterError as exc:
@@ -433,24 +407,26 @@ class App:
             self._events.put(("error", f"Unexpected error: {exc}"))
 
     def _poll(self, path):
+        latest = None
         while True:
             try:
                 kind, value = self._events.get_nowait()
             except queue.Empty:
+                if latest is not None:
+                    self.bar.set(latest)
                 self.root.after(40, self._poll, path)
                 return
             if kind == "progress":
-                self.progress["value"] = value
+                latest = value
                 continue
-            self._set_busy(False)
+            self._busy = False
             if kind == "done":
-                self._show_result(value)
+                self.result = value
+                self.show_result()
             elif kind == "exists":
                 self._ask_overwrite(path, value)
             else:
-                self._set_status("The .ipa was not created.", ERROR)
-                text = value[:1].upper() + value[1:]
-                messagebox.showerror(APP_TITLE, text, parent=self.root)
+                self.show_start(value[:1].upper() + value[1:] + ".")
             return
 
     def _ask_overwrite(self, path, ipa):
@@ -462,73 +438,30 @@ class App:
             default="no",
             parent=self.root,
         ):
-            self.convert_path(path, overwrite=True)
+            self.open_path(path, overwrite=True)
         else:
-            self._set_status("Cancelled. The existing .ipa was kept.")
+            self.show_start()
 
-    def _show_result(self, result):
-        values = (
-            result.version,
-            result.bundle_id,
-            result.minimum_ios and f"iOS {result.minimum_ios}",
-            f"{result.files} files, {result.execs} executables, {format_size(result.bytes)}",
-            result.output,
-        )
-        self.name_var.set(result.name)
-        for name, value in zip(self.FIELDS, values):
-            self.field_vars[name].set(value or "Not set")
-        self.warning_var.set("\n".join(result.warnings))
-        if result.warnings:
-            self.warning_label.grid()
-        else:
-            self.warning_label.grid_remove()
-        self._last_output = result.output
-        self.empty.pack_forget()
-        self.card.pack(fill="both", expand=True)
-        name = os.path.basename(result.output)
-        self._set_status(f"{name} is ready ({format_size(result.size)}).", SUCCESS)
-
+    # ---------------------------------------------------------------- results
     def _output_ready(self):
-        if self._last_output and os.path.isfile(self._last_output):
+        if os.path.isfile(self.result.output):
             return True
-        self._set_status("The .ipa is no longer there. Import the app again.", ERROR)
+        self.show_start("The .ipa is no longer there. Choose the app again.")
         return False
 
-    def send_to_sideloadly(self):
-        if not self._output_ready():
-            return
-        exe = self._sideloadly_exe or find_sideloadly()
-        if not exe or not os.path.isfile(exe):
-            if not messagebox.askokcancel(
-                APP_TITLE,
-                "Sideloadly was not found on this computer.\n\n"
-                "It is a separate program that you install yourself. "
-                "If you already have it, press OK and choose sideloadly.exe.",
-                parent=self.root,
-            ):
-                return
-            exe = filedialog.askopenfilename(
-                parent=self.root,
-                title="Find sideloadly.exe",
-                filetypes=[("Sideloadly", "sideloadly.exe"), ("Programs", "*.exe")],
+    def install_on_iphone(self):
+        if self._output_ready():
+            self._new_page(2)
+            self.install_view = InstallView(
+                self.page, self.theme, self.result.output, self.result.name, find_helper(),
+                self.show_result, lambda: self.panel.set_step(3),
             )
-            if not exe:
-                return
-        try:
-            launch_external([exe, self._last_output], cwd=os.path.dirname(exe))
-        except OSError as exc:
-            self._set_status("Could not start Sideloadly.", ERROR)
-            messagebox.showerror(
-                APP_TITLE, f"Could not start Sideloadly:\n{exc}", parent=self.root
-            )
-            return
-        self._sideloadly_exe = exe
-        self._set_status("Sent to Sideloadly. Sign and install it from there.", SUCCESS)
+            self.install_view.pack(fill="both", expand=True)
 
     def open_output_folder(self):
         if not self._output_ready():
             return
-        path = os.path.normpath(self._last_output)
+        path = os.path.normpath(self.result.output)
         try:
             if os.name == "nt":
                 launch_external(f'explorer /select,"{path}"')
@@ -537,15 +470,15 @@ class App:
             else:
                 launch_external(["xdg-open", os.path.dirname(path)])
         except OSError as exc:
-            self._set_status(f"Could not open the folder: {exc}", ERROR)
+            messagebox.showerror(APP_TITLE, f"Could not open the folder: {exc}", parent=self.root)
 
     def show_about(self):
         if messagebox.askyesno(
             f"About {APP_TITLE}",
             f"{APP_TITLE}\nVersion {__version__}\n\n"
-            "Packages a compiled iOS .app bundle into an .ipa file. "
-            "It does not compile or sign apps.\n\n"
-            "Not affiliated with Apple or Sideloadly.\n\n"
+            "Packages a compiled iOS .app bundle into an .ipa file, and can sign and "
+            "install it on an iPhone. It does not compile apps.\n\n"
+            "Not affiliated with Apple.\n\n"
             "Open the project page on GitHub?",
             icon="info",
             default="no",
@@ -553,21 +486,10 @@ class App:
         ):
             webbrowser.open(HOME_URL)
 
-    # ---------------------------------------------------------------- helpers
-    def _set_busy(self, busy):
-        self._busy = busy
-        state = ["disabled"] if busy else ["!disabled"]
-        for button in (self.import_btn, self.folder_btn, self.open_btn, self.sideload_btn):
-            button.state(state)
-        self.progress["value"] = 0
-        if busy:
-            self.progress.grid()
-        else:
-            self.progress.grid_remove()
-
-    def _set_status(self, text, color=MUTED):
-        self.status_var.set(text)
-        self.status_label.configure(fg=color)
+    def quit(self):
+        if self.install_view:
+            self.install_view.close()  # stops the helper program too
+        self.root.destroy()
 
     def run(self):
         self.root.mainloop()
@@ -575,9 +497,9 @@ class App:
 
 def main():
     app = App()
-    # A file or folder dropped on the exe (or its shortcut) is converted at once.
+    # A file or folder dropped on the exe (or its shortcut) is opened at once.
     if len(sys.argv) > 1:
-        app.root.after(100, app.convert_path, sys.argv[1])
+        app.root.after(100, app.open_path, sys.argv[1])
     app.run()
 
 

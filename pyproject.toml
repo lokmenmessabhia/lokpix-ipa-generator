@@ -10,6 +10,9 @@ requires-python = ">=3.8"
 license = { text = "MIT" }
 dynamic = ["version"]
 
+[project.optional-dependencies]
+window = ["pillow", "tkinterdnd2"]
+
 [project.urls]
 Homepage = "https://github.com/lokmenmessabhia/lokpix-ipa-generator"
 
@@ -21,10 +24,10 @@ ipaconverter = "ipaconverter:main"
 lokpix-ipa-gui = "ipaconverter_gui:main"
 
 [tool.setuptools]
-py-modules = ["ipaconverter", "ipaconverter_gui"]
+py-modules = ["ipaconverter", "ipaconverter_gui", "iphone_install", "ui"]
 
 [tool.setuptools.data-files]
-"share/lokpix-ipa-generator" = ["assets/lokpix.ico", "assets/logo.png"]
+"share/lokpix-ipa-generator" = ["assets/lokpix.ico", "assets/logo.png", "assets/mark-white.png"]
 
 [tool.setuptools.dynamic]
 version = { attr = "ipaconverter.__version__" }

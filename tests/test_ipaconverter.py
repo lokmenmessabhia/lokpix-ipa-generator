@@ -166,6 +166,14 @@ class ConvertTest(unittest.TestCase):
             fh.write(b"hello")
         self.fails(self.path("text.zip"), "not a valid zip")
 
+    def test_read_ipa(self):
+        made = ipa.generate(self.make_zip())
+        read = ipa.read_ipa(made.output)
+        for name in ("name", "version", "bundle_id", "output", "files", "execs", "bytes"):
+            self.assertEqual(getattr(read, name), getattr(made, name), name)
+        with self.assertRaisesRegex(ipa.ConverterError, "not a valid .ipa"):
+            ipa.read_ipa(__file__)
+
     def test_password_protected_zip(self):
         path = self.make_zip()
         with open(path, "rb") as fh:
