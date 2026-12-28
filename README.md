@@ -39,7 +39,8 @@ Get-FileHash .\LokPix-IPA-Generator-1.1.0-setup.exe
 1. Drop a zipped `.app`, an `.app` folder or a finished `.ipa` on the window. You can also use **Choose a file** (`Ctrl+O`) or **Choose a folder** (`Ctrl+Shift+O`).
 2. The `.ipa` is saved next to what you chose. If one is already there, you are asked before it is replaced.
 3. You see the app's name, version, bundle ID, minimum iOS and contents.
-4. Click **Install on iPhone** to sign and install it, or **Show in folder** to see the file.
+4. The panel on the right shows the connected iPhone: model, iOS version, battery, storage, Developer Mode, serial number, IMEI and UDID. It is read over the cable and stays on your computer. "Battery health" is calculated from the battery's own data, so it can differ a little from the number in Settings.
+5. Click **Install on iPhone** to sign and install it, or **Show in folder** to see the file.
 
 ## Install on an iPhone
 
@@ -47,7 +48,10 @@ You need a USB cable, an Apple ID, and the Apple driver for Windows, which comes
 
 1. Connect the iPhone, unlock it, and tap **Trust** if it asks.
 2. Click **Install on iPhone**, enter your Apple ID and password, then the code that Apple sends you.
-3. On the iPhone, open **Settings > General > VPN & Device Management**, tap your Apple ID, then **Trust**. On iOS 16 or newer, also turn on **Settings > Privacy & Security > Developer Mode**.
+3. On the iPhone, open **Settings > General > VPN & Device Management**, tap your Apple ID, then **Trust**.
+4. On iOS 16 or newer, Developer Mode must be on. If the panel says it is off, click **Turn on Developer Mode**.
+
+**Developer Mode.** If the iPhone has a passcode, Apple does not let a computer turn it on. LokPix then makes the switch visible in **Settings > Privacy & Security** and shows you the steps to finish on the iPhone. Without a passcode, LokPix turns it on, the iPhone restarts, and you confirm it there. It lowers some of the iPhone's protection, so turn it off when you no longer need it.
 
 **Apple's limits.** With a free Apple ID, the app stops opening after 7 days and must be installed again: drop the same `.ipa` on the window. You can only have a few such apps at once, and only register a few new ones each week. The installed app gets your team's ID added to its bundle ID, so it is separate from an App Store copy.
 

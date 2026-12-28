@@ -262,14 +262,14 @@ class Choices(tk.Frame):
 class Progress(tk.Canvas):
     """A bar in the logo's colours."""
 
-    def __init__(self, parent, theme, width):
+    def __init__(self, parent, theme, width, back=WHITE, track=TINT):
         self._size = (width, theme.px(10))
         super().__init__(
-            parent, width=width, height=self._size[1], bg=WHITE, bd=0, highlightthickness=0
+            parent, width=width, height=self._size[1], bg=back, bd=0, highlightthickness=0
         )
         radius = self._size[1] // 2
-        self._track = rounded(*self._size, radius, TINT)
-        self._full = rounded(*self._size, radius, (SKY, DEEP))
+        self._track = rounded(*self._size, radius, track, back=back)
+        self._full = rounded(*self._size, radius, (SKY, DEEP), back=back)
         self.create_image(0, 0, image=self._track, anchor="nw")
         self._bar = None
         self.set(0)

@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox
 from PIL import Image, ImageDraw, ImageTk
 
 import ui
-from iphone_install import InstallView, find_helper
+from iphone_install import DeveloperModeView, InstallView, IphonePanel, find_helper
 from ipaconverter import (
     APP_NAME,
     ConverterError,
@@ -203,7 +203,7 @@ class App:
         self.root.title(APP_TITLE)
         self.root.configure(bg=ui.WHITE)
         self.result = None
-        self.install_view = None
+        self.view = None
         self._busy = False
         self._events = queue.Queue()
         self._set_window_icon()
@@ -214,6 +214,14 @@ class App:
         self.page = tk.Frame(self.root, bg=ui.WHITE, padx=px(38), pady=px(34))
         self.page.pack(side="left", fill="both", expand=True)
 
+        helper = find_helper()
+        self.iphone = None
+        if helper:
+            self.iphone = IphonePanel(
+                self.root, self.theme, helper, self._on_devices, self.turn_on_developer_mode
+            )
+            self.iphone.pack(side="right", fill="y")
+
         self.root.bind("<Control-o>", lambda _e: self.choose_file())
         self.root.bind("<Control-Shift-O>", lambda _e: self.choose_folder())
         self.root.bind("<F1>", lambda _e: self.show_about())
@@ -223,7 +231,9 @@ class App:
             self.root.dnd_bind("<<Drop>>", self._on_drop)
         self.show_start()
 
-        width, height = px(264) + self.width + 2 * px(38), px(640)
+        width, height = px(264) + self.width + 2 * px(38), px(690)
+        if self.iphone:
+            width += px(300)
         x = (self.root.winfo_screenwidth() - width) // 2
         y = max(0, (self.root.winfo_screenheight() - height) // 2 - px(24))
         self.root.geometry(f"{width}x{height}+{x}+{y}")
@@ -241,7 +251,7 @@ class App:
     def _new_page(self, step):
         for child in self.page.winfo_children():
             child.destroy()
-        self.install_view = None
+        self.view = None
         self.panel.set_step(step)
 
     def _text(self, text, gap=0, font=None, color=ui.MUTED, parent=None):
@@ -344,7 +354,7 @@ class App:
         ui.Button(self.page, self.theme, "Choose another app", self.show_start, "quiet").pack(
             anchor="w", pady=(px(14), 0)
         )
-        if not find_helper():
+        if not self.iphone:
             install.enable(False)
             self._text("Installing on an iPhone needs the Windows app from the releases page.", 10,
                        self.theme.small)
@@ -352,7 +362,7 @@ class App:
     # ---------------------------------------------------------------- choosing
     def _locked(self):
         """True while something runs that a new app must not interrupt."""
-        return self._busy or self.install_view is not None
+        return self._busy or self.view is not None
 
     def _on_drop(self, event):
         paths = self.root.tk.splitlist(event.data)
@@ -452,11 +462,31 @@ class App:
     def install_on_iphone(self):
         if self._output_ready():
             self._new_page(2)
-            self.install_view = InstallView(
-                self.page, self.theme, self.result.output, self.result.name, find_helper(),
-                self.show_result, lambda: self.panel.set_step(3),
+            self.view = InstallView(
+                self.page, self.theme, self.iphone.exe,
+                (self.iphone.devices, self.iphone.problem), self.show_result,
+                self.result.output, self.result.name, lambda: self.panel.set_step(3),
+                self.turn_on_developer_mode,
             )
-            self.install_view.pack(fill="both", expand=True)
+            self.view.pack(fill="both", expand=True)
+
+    def turn_on_developer_mode(self, udid):
+        if self._busy or (self.view and not self.view.finished):
+            messagebox.showinfo(
+                APP_TITLE, "Finish or cancel what is open first.", parent=self.root
+            )
+            return
+        back = self.show_result if self.result else self.show_start
+        self._new_page(2 if self.result else 0)
+        self.view = DeveloperModeView(
+            self.page, self.theme, self.iphone.exe,
+            (self.iphone.devices, self.iphone.problem), back, udid,
+        )
+        self.view.pack(fill="both", expand=True)
+
+    def _on_devices(self, devices, problem):
+        if self.view:
+            self.view.set_devices(devices, problem)
 
     def open_output_folder(self):
         if not self._output_ready():
@@ -487,8 +517,10 @@ class App:
             webbrowser.open(HOME_URL)
 
     def quit(self):
-        if self.install_view:
-            self.install_view.close()  # stops the helper program too
+        if self.view:
+            self.view.close()  # stops the helper program too
+        if self.iphone:
+            self.iphone.stop()
         self.root.destroy()
 
     def run(self):

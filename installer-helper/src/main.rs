@@ -4,7 +4,12 @@
 //! stdout, one JSON object per line. The Apple ID password arrives on stdin
 //! only: never as an argument, never in a file, and it is never printed.
 //!
-//! `lokpix-install devices` prints the connected devices and exits.
+//! `lokpix-install watch` reports the connected iPhones at every change, until
+//! stdin closes:
+//!     {"event": "devices", "items": [...], "problem": "..." or null}
+//! `lokpix-install developer-mode` reads one request line: {"udid": "..."}
+//! then writes {"event": "restarting"} if the iPhone restarts, and ends with
+//!     {"event": "done", "result": "on", "confirm" or "settings"} or an error
 //! `lokpix-install install` reads one request line:
 //!     {"apple_id": "...", "password": "...", "ipa": "...", "udid": "..."}
 //! then writes events:
@@ -17,11 +22,17 @@
 //!         answer: {"revoke": ["serial", ...]}; an empty list cancels
 //!     {"event": "done"} or {"event": "error", "kind": "...", "message": "..."}
 
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use idevice::provider::UsbmuxdProvider;
+use idevice::IdeviceService;
+use idevice::amfi::AmfiClient;
+use idevice::diagnostics_relay::DiagnosticsRelayClient;
+use idevice::lockdown::LockdownClient;
+use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection, UsbmuxdDevice};
 use isideload::SideloadError;
 use isideload::anisette::remote_v3::RemoteV3AnisetteProvider;
@@ -136,20 +147,184 @@ fn provider(device: &UsbmuxdDevice) -> Result<UsbmuxdProvider, Report> {
     Ok(device.to_provider(UsbmuxdAddr::from_env_var()?, "lokpix-install"))
 }
 
-async fn list_devices() -> Result<(), Report> {
-    let mut items = Vec::new();
-    for device in usb_devices().await? {
-        // Fails while the iPhone is locked or does not trust this computer.
-        let info = IdeviceInfo::from_device(&provider(&device)?).await.ok();
-        items.push(json!({
-            "udid": device.udid,
-            "name": info.as_ref().map(|i| &i.name),
-            "ios": info.as_ref().map(|i| &i.version),
-            "ready": info.is_some(),
-        }));
+async fn lockdown_session(provider: &UsbmuxdProvider) -> Result<LockdownClient, Report> {
+    let mut lockdown = LockdownClient::connect(provider).await?;
+    let pairing = provider
+        .get_pairing_file()
+        .await
+        .context("Could not read the device pairing file")?;
+    lockdown
+        .start_session(&pairing)
+        .await
+        .context("Could not start a lockdown session")?;
+    Ok(lockdown)
+}
+
+/// None on iOS 15 and older, which have no Developer Mode.
+async fn developer_mode(lockdown: &mut LockdownClient) -> Option<bool> {
+    lockdown
+        .get_value(Some("DeveloperModeStatus"), Some("com.apple.security.mac.amfi"))
+        .await
+        .ok()?
+        .as_boolean()
+}
+
+/// Turns Developer Mode on as far as Apple lets a computer do it. With a passcode
+/// the computer can only make the switch visible in Settings; the owner turns it on.
+async fn turn_on_developer_mode() -> Result<(), Report> {
+    let request = receive().ok_or_else(|| report!("No request received"))?;
+    let udid = request["udid"].as_str().unwrap_or_default().to_string();
+    let find = async || -> Result<UsbmuxdDevice, Report> {
+        let device = usb_devices().await?.into_iter().find(|d| d.udid == udid);
+        Ok(device.ok_or_else(|| report!("The iPhone is no longer connected"))?)
+    };
+    let done = |result: &str| send(json!({"event": "done", "result": result}));
+
+    let provider_now = provider(&find().await?)?;
+    let mut lockdown = lockdown_session(&provider_now).await?;
+    match developer_mode(&mut lockdown).await {
+        Some(true) => {
+            done("on");
+            return Ok(());
+        }
+        Some(false) => {}
+        None => return Err(report!("This iPhone has no Developer Mode. It needs iOS 16 or newer")),
     }
-    send(json!({"event": "devices", "items": items}));
+    let passcode = lockdown.get_value(Some("PasswordProtected"), None).await;
+    let passcode = passcode.ok().and_then(|v| v.as_boolean()).unwrap_or(true);
+    let started = !passcode
+        && AmfiClient::connect(&provider_now).await?.enable_developer_mode().await.is_ok();
+    if !started {
+        // A new connection: the service may close the old one after a refusal.
+        AmfiClient::connect(&provider_now).await?.reveal_developer_mode_option_in_ui().await?;
+        done("settings");
+        return Ok(());
+    }
+
+    send(json!({"event": "restarting"}));
+    let start = Instant::now();
+    let mut restarted = false;
+    while start.elapsed() < Duration::from_secs(300) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let Ok(device) = find().await else {
+            restarted = true;
+            continue;
+        };
+        if !restarted {
+            continue;
+        }
+        // Until the iPhone has started and is unlocked, these fail: try again.
+        let confirm = async {
+            let provider = provider(&device)?;
+            let mut lockdown = lockdown_session(&provider).await?;
+            if developer_mode(&mut lockdown).await == Some(true) {
+                return Ok::<_, Report>("on");
+            }
+            AmfiClient::connect(&provider).await?.accept_developer_mode().await?;
+            Ok("confirm")
+        };
+        if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(10), confirm).await {
+            done(result);
+            return Ok(());
+        }
+    }
+    done("confirm");
     Ok(())
+}
+
+/// Everything the side panel shows about one iPhone. It only reads.
+async fn details(device: &UsbmuxdDevice) -> Result<Value, Report> {
+    let provider = provider(device)?;
+    let mut lockdown = lockdown_session(&provider).await?;
+    let developer_mode = developer_mode(&mut lockdown).await;
+    let mut domain = async |name: Option<&str>| {
+        let value = lockdown.get_value(None, name).await.ok();
+        value.and_then(plist::Value::into_dictionary).unwrap_or_default()
+    };
+    let main = domain(None).await;
+    let battery = domain(Some("com.apple.mobile.battery")).await;
+    let disk = domain(Some("com.apple.disk_usage")).await;
+    let registry = match DiagnosticsRelayClient::connect(&provider).await {
+        Ok(mut relay) => relay.ioregistry(None, None, Some("IOPMPowerSource")).await.ok(),
+        Err(_) => None,
+    };
+    let registry = registry.flatten().unwrap_or_default();
+
+    let text = |key: &str| main.get(key).and_then(plist::Value::as_string);
+    let number = |from: &plist::Dictionary, key: &str| {
+        from.get(key).and_then(plist::Value::as_signed_integer)
+    };
+    let name = text("DeviceName").ok_or_else(|| report!("The iPhone did not give its name"))?;
+    let health = match (number(&registry, "NominalChargeCapacity"), number(&registry, "DesignCapacity")) {
+        (Some(now), Some(new)) if now > 0 && new > 0 => Some((now * 100 / new).min(100)),
+        _ => None,
+    };
+    let model = [text("ModelNumber"), text("RegionInfo")];
+    Ok(json!({
+        "udid": device.udid,
+        "ready": true,
+        "name": name,
+        "ios": text("ProductVersion"),
+        "build": text("BuildVersion"),
+        "type": text("ProductType"),
+        "model": model.into_iter().flatten().collect::<String>(),
+        "developer_mode": developer_mode,
+        "activation": text("ActivationState"),
+        "serial": text("SerialNumber"),
+        "imei": text("InternationalMobileEquipmentIdentity"),
+        "disk_total": number(&disk, "TotalDiskCapacity"),
+        "disk_free": number(&disk, "AmountDataAvailable"),
+        "battery": number(&battery, "BatteryCurrentCapacity"),
+        "charging": battery.get("BatteryIsCharging").and_then(plist::Value::as_boolean),
+        "health": health,
+        "cycles": number(&registry, "CycleCount"),
+        "temperature": number(&registry, "Temperature").map(|t| t as f64 / 100.0),
+    }))
+}
+
+/// Reports the connected iPhones now and at every change, until stdin closes.
+async fn watch() -> Result<(), Report> {
+    // The window holds the other end; it closes even if the window crashes.
+    std::thread::spawn(|| {
+        while receive().is_some() {}
+        std::process::exit(0);
+    });
+    let mut known: HashMap<String, (Instant, Value)> = HashMap::new();
+    let mut last = Value::Null;
+    loop {
+        let (devices, problem) = match usb_devices().await {
+            Ok(devices) => (devices, None),
+            Err(error) => (Vec::new(), Some(explain(&error).0)),
+        };
+        known.retain(|udid, _| devices.iter().any(|d| &d.udid == udid));
+        let mut items = Vec::new();
+        for device in &devices {
+            let fresh = known
+                .get(&device.udid)
+                .filter(|(read, _)| read.elapsed() < Duration::from_secs(15));
+            let item = match fresh {
+                Some((_, item)) => item.clone(),
+                None => match tokio::time::timeout(Duration::from_secs(8), details(device)).await {
+                    Ok(Ok(item)) => {
+                        known.insert(device.udid.clone(), (Instant::now(), item.clone()));
+                        item
+                    }
+                    // It is locked or does not trust this computer yet: ask again next time.
+                    _ => match known.get(&device.udid) {
+                        Some((_, item)) => item.clone(),
+                        None => json!({"udid": device.udid, "ready": false}),
+                    },
+                },
+            };
+            items.push(item);
+        }
+        let event = json!({"event": "devices", "items": items, "problem": problem});
+        if event != last {
+            send(event.clone());
+            last = event;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
 }
 
 async fn install() -> Result<(), Report> {
@@ -279,7 +454,8 @@ async fn main() -> ExitCode {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _ = isideload::init();
     let result = match std::env::args().nth(1).as_deref() {
-        Some("devices") => list_devices().await,
+        Some("watch") => watch().await,
+        Some("developer-mode") => turn_on_developer_mode().await,
         Some("install") => install().await,
         _ => {
             eprintln!("lokpix-install is started by LokPix IPA Generator.");
